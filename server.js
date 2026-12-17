@@ -541,6 +541,12 @@ function createServer() {
           } catch (err) {
             console.error(`[send-emails] ❌ ${r.email}:`, err.message);
             failedCount++;
+            // 单封失败后主动丢弃残留写信窗口，避免最后一封失败时留下空草稿。
+            try {
+              await automation._closeAnyComposeWindow();
+            } catch (cleanupErr) {
+              console.error('[send-emails] 清理写信窗口失败:', cleanupErr.message);
+            }
             await new Promise(resolve => setTimeout(resolve, 3000));
           }
 
@@ -617,6 +623,12 @@ function createServer() {
             failedCount++;
             results.push({ email: r.email, status: 'error', error: err.message });
             console.error(`[reinvite-emails] ❌ ${r.email}:`, err.message);
+            // 复邀失败后也尝试丢弃残留草稿；Reply 编辑器与 Compose 的按钮不同，失败不影响主流程。
+            try {
+              await automation._closeAnyComposeWindow();
+            } catch (cleanupErr) {
+              console.error('[reinvite-emails] 清理窗口失败:', cleanupErr.message);
+            }
             await new Promise(resolve => setTimeout(resolve, 3000));
           }
           // 每个红人间隔几秒，防 Gmail 限流

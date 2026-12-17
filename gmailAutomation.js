@@ -1,7 +1,5 @@
 import { chromium } from 'playwright';
 import path from 'path';
-import fs from 'fs';
-import EventEmitter from 'events';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -25,9 +23,21 @@ const COMPOSE_SELECTORS = [
 // 用 Playwright 的 :visible 伪类先把隐藏元素过滤掉，.first() 拿到的就是真正可见的按钮。
 const COMPOSE_VISIBLE_SELECTOR = COMPOSE_SELECTORS.map(s => `${s}:visible`).join(', ');
 
-class GmailAutomation extends EventEmitter {
+// 内联回复框的正文编辑器。Gmail 有时不再给 role="textbox" / .Am.Al.editable，
+// 但仍是可见的 contenteditable，因此必须保留宽的兜底选择器。
+const REPLY_BODY_SELECTORS = [
+  'div[role="textbox"][aria-label*="Message Body"]',
+  'div[role="textbox"][aria-label*="邮件正文"]',
+  'div[role="textbox"][contenteditable="true"]',
+  '.Am.Al.editable',
+  'div[aria-label*="Message Body"][contenteditable="true"]',
+  'div[aria-label*="邮件正文"][contenteditable="true"]',
+  'div[contenteditable="true"]',
+];
+const REPLY_BODY_SELECTOR = REPLY_BODY_SELECTORS.join(', ');
+
+class GmailAutomation {
   constructor(options = {}) {
-    super();
     this.userDataDir = options.userDataDir || path.join(__dirname, '.browser-profile-playwright');
     this.headless = options.headless !== undefined ? options.headless : false;
     this.scheduleHour = options.scheduleHour || 23;   // 11 PM
@@ -36,7 +46,6 @@ class GmailAutomation extends EventEmitter {
     this.browser = null;
     this.context = null;
     this.page = null;
-    this.isRunning = false;
     this.composeCount = 0;
   }
 
@@ -58,6 +67,16 @@ class GmailAutomation extends EventEmitter {
         '--disable-setuid-sandbox',
         '--disable-blink-features=AutomationControlled',
       ],
+    }).catch((err) => {
+      const msg = String((err && err.message) || err || '');
+      if (/ProcessSingleton|SingletonLock|already in use|profile.*in use|user data dir.*in use/i.test(msg)) {
+        throw new Error(
+          'Gmail 自动化专用浏览器配置正在被占用：' + userDataDir +
+          '。请先关闭正在使用该自动化配置的浏览器/程序，不要手动在这个 profile 里写信；' +
+          '确认没有自动化进程后再重试。原始错误：' + msg.slice(0, 240)
+        );
+      }
+      throw err;
     });
 
     const pages = this.context.pages();
@@ -98,14 +117,33 @@ class GmailAutomation extends EventEmitter {
     const currentUrl = this.page.url();
     this._log(`当前URL: ${currentUrl}`);
 
+    // 代理/VPN 断开时 page.goto 可能"成功"落在 Chromium 错误页，
+    // 此时 URL 是 chrome-error://chromewebdata/，直接报原始 URL 对用户没有意义。
+    if (currentUrl.startsWith('chrome-error://')) {
+      let detail = '';
+      try {
+        detail = ((await this.page.evaluate(() => (document.body && document.body.innerText) || '')) || '')
+          .replace(/\s+/g, ' ').trim().slice(0, 240);
+      } catch { /* 错误页取不到文字就算了 */ }
+      throw new Error(
+        '打不开 Gmail：网络或代理不通（浏览器显示的是错误页，不是 Gmail 登录页）。' +
+        (detail ? ' 浏览器提示：' + detail : '') +
+        ' —— 请确认 VPN / 代理已连上，然后重试。'
+      );
+    }
+
     if (currentUrl.includes('accounts.google.com')) {
       this._log('⚠️ 检测到需要登录，请在打开的浏览器窗口中手动完成登录 (5分钟超时)...');
       try {
-        // 等待 URL 变回 mail.google.com
-        await this.page.waitForURL('**/mail.google.com/**', { timeout: 300000 });
+        // 只认真正落在 mail.google.com 上的页面：
+        // 登录页 URL 的 continue=https://mail.google.com/mail/u/0/ 会让
+        // glob '**/mail.google.com/**' 在登录页就假命中，导致 3ms 后误报登录成功。
+        await this.page.waitForURL((url) => url.hostname === 'mail.google.com', { timeout: 300000 });
         this._log('✅ 登录成功！');
       } catch {
-        throw new Error('登录超时（5分钟），请重新运行并完成登录。');
+        let where = '(页面已关闭)';
+        try { where = this.page.url(); } catch { /* ignore */ }
+        throw new Error(`登录未完成（5分钟超时或窗口已关闭），当前停留在 ${where}`);
       }
     }
 
@@ -134,76 +172,6 @@ class GmailAutomation extends EventEmitter {
     }
 
     this._log('✅ Gmail已完全就绪');
-  }
-
-  async sendBatchEmails(pairs, subjectTemplate, scheduleTime) {
-    if (this.isRunning) {
-      throw new Error('已有任务在运行中，请等待完成');
-    }
-
-    // Parse schedule time (e.g. "23:10")
-    if (scheduleTime) {
-      const parts = scheduleTime.split(':');
-      this.scheduleHour = parseInt(parts[0], 10);
-      this.scheduleMinute = parseInt(parts[1], 10) || 0;
-    }
-
-    this.isRunning = true;
-    const results = [];
-
-    try {
-      await this.ensureLoggedIn();
-
-      for (let i = 0; i < pairs.length; i++) {
-        const { channelId, email, brand, name } = pairs[i];
-
-        this._emitProgress(i + 1, pairs.length, channelId, email, 'processing',
-          `[${i + 1}/${pairs.length}] 正在处理: ${email}`);
-
-        try {
-          const subject = this.generateSubject(subjectTemplate, name);
-          const templateName = this._getTemplateForBrand(brand);
-          await this.sendSingleEmail(email, name, templateName, subject, scheduleTime);
-          results.push({ channelId, email, status: 'success' });
-
-          this._emitProgress(i + 1, pairs.length, channelId, email, 'success',
-            `[${i + 1}/${pairs.length}] 已定时: ${email}`);
-        } catch (err) {
-          console.error(`[ERROR] ${email}:`, err.message);
-          results.push({ channelId, email, status: 'error', error: err.message });
-
-          this._emitProgress(i + 1, pairs.length, channelId, email, 'error',
-            `[${i + 1}/${pairs.length}] 失败: ${email} - ${err.message}`);
-
-          this._log('等待3秒后继续下一封...');
-          await this._sleep(3000);
-        }
-
-        if (i < pairs.length - 1) {
-          await this._sleep(2000);
-        }
-      }
-
-      const success = results.filter(r => r.status === 'success').length;
-      const failed = results.filter(r => r.status === 'error').length;
-
-      this.emit('complete', {
-        total: pairs.length, success, failed,
-        message: `处理完毕: ${success} 成功, ${failed} 失败`,
-      });
-    } catch (err) {
-      this.emit('complete', {
-        total: pairs.length,
-        success: results.filter(r => r.status === 'success').length,
-        failed: pairs.length - results.filter(r => r.status === 'success').length,
-        message: `处理中断: ${err.message}`,
-      });
-      throw err;
-    } finally {
-      this.isRunning = false;
-    }
-
-    return results;
   }
 
   // ─── 单封邮件 ────────────────────────────────────
@@ -589,38 +557,44 @@ class GmailAutomation extends EventEmitter {
       await this._safeClick(replyBtn, 'Reply 按钮');
       this._log('已点击 Reply 按钮');
     } else {
-      // ★ 键盘 R 兜底前必须检查焦点：焦点若在正文/输入框/可编辑区，按 R 会把 "r" 打进正文
-      //   （第二封复邀时 Reply 没找到 → 盲按 R → 焦点还在正文 → 形成 "rHi ..."）。
-      this._log('未找到 Reply 按钮，尝试键盘 R 兜底（先检查焦点）...');
-      const focus = await this.page.evaluate(() => {
-        const el = document.activeElement;
-        if (!el) return { tag: '', role: '', aria: '', contenteditable: false, isInput: false, cls: '' };
-        const tag = (el.tagName || '').toLowerCase();
-        return {
-          tag,
-          role: el.getAttribute('role') || '',
-          aria: el.getAttribute('aria-label') || '',
-          contenteditable: el.isContentEditable || el.getAttribute('contenteditable') === 'true',
-          isInput: tag === 'input' || tag === 'textarea',
-          cls: (typeof el.className === 'string' ? el.className : '').slice(0, 80),
-        };
-      }).catch(() => ({ tag: '', role: '', aria: '', contenteditable: false, isInput: false, cls: '' }));
-      this._log(`R 兜底前 focus: ${JSON.stringify(focus)}`);
-      const isEditable = focus.isInput || focus.contenteditable || /Message Body|邮件正文|回复|compose|正文/i.test(focus.aria || '');
-      if (isEditable) {
-        this._log('⚠️ 焦点在可编辑区域，放弃键盘 R 兜底（避免把 "r" 打进正文）。');
+      // Gmail 的 Reply 控件样式经常变：aria-label / data-tooltip / 内部文本
+      // 都可能缺失或变化。用可见元素的语义做最后一层 DOM 兜底。
+      const domReply = await this._findReplyControlByDom();
+      if (domReply) {
+        this._log('未命中固定选择器，使用 DOM 语义兜底找到 Reply 控件');
+        await this._safeClick(domReply, 'Reply 按钮(DOM兜底)');
       } else {
-        this._log('焦点安全，按 R 打开回复框');
-        await this.page.keyboard.press('r');
+        // ★ 键盘 R 兜底前必须检查焦点：焦点若在正文/输入框/可编辑区，按 R 会把 "r" 打进正文
+        //   （第二封复邀时 Reply 没找到 → 盲按 R → 焦点还在正文 → 形成 "rHi ..."）。
+        this._log('未找到 Reply 按钮，尝试键盘 R 兜底（先检查焦点）...');
+        const focus = await this.page.evaluate(() => {
+          const el = document.activeElement;
+          if (!el) return { tag: '', role: '', aria: '', contenteditable: false, isInput: false, cls: '' };
+          const tag = (el.tagName || '').toLowerCase();
+          return {
+            tag,
+            role: el.getAttribute('role') || '',
+            aria: el.getAttribute('aria-label') || '',
+            contenteditable: el.isContentEditable || el.getAttribute('contenteditable') === 'true',
+            isInput: tag === 'input' || tag === 'textarea',
+            cls: (typeof el.className === 'string' ? el.className : '').slice(0, 80),
+          };
+        }).catch(() => ({ tag: '', role: '', aria: '', contenteditable: false, isInput: false, cls: '' }));
+        this._log(`R 兜底前 focus: ${JSON.stringify(focus)}`);
+        const isEditable = focus.isInput || focus.contenteditable || /Message Body|邮件正文|回复|compose|正文/i.test(focus.aria || '');
+        if (isEditable) {
+          this._log('⚠️ 焦点在可编辑区域，放弃键盘 R 兜底（避免把 "r" 打进正文）。');
+        } else {
+          this._log('焦点安全，按 R 打开回复框');
+          await this.page.keyboard.press('r');
+        }
       }
     }
 
-    // 验证回复框真的打开（内联回复框出现可编辑正文文本框 / More send options 按钮）
+    // 验证回复框真的打开。优先用宽兜底：Gmail 回复框可能只剩普通 contenteditable。
     const opened = await this._waitForAnyVisible([
-      'div[role="textbox"][aria-label*="Message Body"]',
-      'div[role="textbox"][contenteditable="true"]',
-      '.Am.Al.editable',
       'div[role="button"][aria-label="More send options"]',
+      ...REPLY_BODY_SELECTORS,
     ], 5000);
 
     if (opened) {
@@ -629,8 +603,93 @@ class GmailAutomation extends EventEmitter {
       return;
     }
 
-    await this._diagnoseSelectorMatches(replySelectors, '点击 Reply 后未打开回复框');
+    await this._diagnoseSelectorMatches(replySelectors, '点击 Reply 后未找到 Reply 按钮');
+    await this._dumpReplyBoxDiagnostics();
     throw new Error('点击 Reply 后未打开回复框（键盘 R 兜底也失败）');
+  }
+
+  // Gmail Reply 控件的语义兜底：不依赖固定 class/aria，按可见文本、tooltip、aria-label
+  // 找「Reply / 回复」按钮。优先精确命中，再取页面最下方的候选（最新邮件）。
+  async _findReplyControlByDom() {
+    const handle = await this.page.evaluateHandle(() => {
+      const vis = (el) => el && (el.offsetParent !== null || el.getClientRects().length > 0);
+      const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+      const nodes = Array.from(document.querySelectorAll(
+        '[role="button"], [role="link"], button, [data-tooltip], span'
+      ));
+      const seen = new Set();
+      const candidates = [];
+      for (const el of nodes) {
+        if (!vis(el)) continue;
+        if (el.closest('.a3s')) continue; // 不点邮件正文里的 “Reply” 链接
+        const text = norm(el.innerText || el.textContent || '');
+        const aria = norm(el.getAttribute('aria-label'));
+        const tooltip = norm(el.getAttribute('data-tooltip'));
+        const title = norm(el.getAttribute('title'));
+        const hay = [aria, tooltip, title, text].join(' ');
+        if (/reply all|全部回复|回复全部|forward|转发|more send|schedule send|定时发送|更多发送选项/i.test(hay)) continue;
+
+        let score = 0;
+        if (/^(reply|回复|答复)$/i.test(aria) || /^(reply|回复|答复)$/i.test(tooltip) || /^(reply|回复|答复)$/i.test(title)) {
+          score = 10;
+        } else if (/^(reply|回复|答复)$/i.test(text)) {
+          score = 8;
+        } else if (/(^|\s)(reply|回复|答复)(\s|$)/i.test(hay)) {
+          score = 4;
+        }
+        if (!score) continue;
+
+        const target = el.closest('[role="button"], [role="link"], button, [data-tooltip]') || el;
+        if (!vis(target) || target === document.body || target === document.documentElement) continue;
+        if (seen.has(target)) continue;
+        seen.add(target);
+        const r = target.getBoundingClientRect();
+        candidates.push({ el: target, score, top: r.top, left: r.left });
+      }
+      candidates.sort((a, b) => (b.score - a.score) || (b.top - a.top) || (b.left - a.left));
+      return candidates.length ? candidates[0].el : null;
+    });
+    const el = handle.asElement();
+    if (!el) {
+      await handle.dispose();
+      this._log('DOM 兜底未找到可见的 Reply/回复 控件');
+      return null;
+    }
+    const info = await el.evaluate((node) => ({
+      tag: (node.tagName || '').toLowerCase(),
+      role: node.getAttribute('role') || '',
+      aria: node.getAttribute('aria-label') || '',
+      tooltip: node.getAttribute('data-tooltip') || '',
+      text: (node.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+      cls: (typeof node.className === 'string' ? node.className : '').slice(0, 100),
+    })).catch(() => null);
+    this._log(`DOM 兜底命中 Reply 控件: ${JSON.stringify(info)}`);
+    return el;
+  }
+
+  // 失败诊断：打印当前可见的 contenteditable / textbox，帮助定位 Gmail DOM 变化。
+  async _dumpReplyBoxDiagnostics() {
+    try {
+      const rows = await this.page.evaluate(() => {
+        const isVisible = (el) => el.offsetParent !== null || el.getClientRects().length > 0;
+        return Array.from(document.querySelectorAll('[contenteditable="true"], [role="textbox"]'))
+          .filter(isVisible)
+          .slice(0, 20)
+          .map((el) => ({
+            tag: (el.tagName || '').toLowerCase(),
+            role: el.getAttribute('role') || '',
+            aria: el.getAttribute('aria-label') || '',
+            cls: (typeof el.className === 'string' ? el.className : '').slice(0, 120),
+            text: (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120),
+          }));
+      });
+      this._log(`诊断 - 当前可见回复/编辑区数量: ${rows.length}`);
+      rows.forEach((r) => this._log(
+        `诊断 - <${r.tag} role="${r.role}" aria="${r.aria}" class="${r.cls}"> text="${r.text}"`
+      ));
+    } catch (err) {
+      this._log(`诊断 - 读取回复框候选失败: ${err.message}`);
+    }
   }
 
   // 复邀定时发送：回复是内联回复框，不在 div[role="dialog"] 里，
@@ -1296,6 +1355,9 @@ async _handleInsertFilesDialog() {
       'div[role="textbox"][aria-label*="Message Body"]',
       'div[role="textbox"][contenteditable="true"]',
       'div[role="textbox"]',
+      'div[aria-label*="Message Body"][contenteditable="true"]',
+      'div[aria-label*="邮件正文"][contenteditable="true"]',
+      'div[contenteditable="true"]',
     ], 5000);
 
     if (!body) {
@@ -1340,28 +1402,6 @@ async _handleInsertFilesDialog() {
   }
 
   // ─── 5. 修改主题 ─────────────────────────────────
-
-  // ─── 标题生成 ──────────────────────────────────
-
-  generateSubject(subjectTemplate, name) {
-    if (!subjectTemplate) return subjectTemplate || '';
-    if (subjectTemplate.includes('{name}')) {
-      return subjectTemplate.replaceAll('{name}', name || '');
-    }
-    return subjectTemplate;
-  }
-
-  // ─── 品牌 → 模板映射 ─────────────────────────────
-
-  _getTemplateForBrand(brand) {
-    const brandMap = {
-      'Saodimallsu': '首次触达-常规毛衣款',
-      'Aoysky': '首次触达-瑜伽款',
-    };
-    return brandMap[brand] || '首次触达-常规毛衣款';
-  }
-
-  // ─── 修改主题 ──────────────────────────────────
 
   async _modifySubject(subject) {
     // 为什么用「locator.fill + 读回验证」而不是直接 JS 赋值：
@@ -1579,35 +1619,81 @@ async _scheduleSend() {
   // ─── 7. 关闭写信窗口 ─────────────────────────────
 
   async _closeAnyComposeWindow() {
-    const closeBtn = await this._waitForAnyVisible([
-      'img[aria-label="Close"]',
-      'div[aria-label="Close"]',
-      'img[aria-label="关闭"]',
-      'div[aria-label="关闭"]',
-      'div[data-tooltip="Close"]',
-      'div[data-tooltip="关闭"]',
-      'img[alt="Close"]',
-      'img[alt="关闭"]',
-    ], 2000);
+    // 没有写信窗口就直接返回；不要为了清理而多等 2 秒。
+    if (!(await this._isComposeWindowOpen())) return;
 
-    if (closeBtn) {
-      await closeBtn.click();
-      await this._sleep(600);
+    this._log('关闭写信窗口并丢弃草稿...');
 
-      // 处理 "保存草稿?" 对话框
-      const discardBtn = await this._waitForAnyVisible([
-        'text="Discard"', 'text="放弃"',
-        'div[role="button"]:has-text("Discard")',
-        'div[role="button"]:has-text("放弃")',
-      ], 1500);
+    // 首选：写信框底部的垃圾桶 = 真正的「丢弃」，不是「关闭并保存」。
+    const discard = await this._waitForAnyVisible([
+      'div[role="button"][aria-label*="Discard"]',
+      'div[role="button"][data-tooltip*="Discard"]',
+      'div[role="button"][aria-label*="舍弃"]',
+      'div[role="button"][aria-label*="丢弃"]',
+    ], 2500);
 
-      if (discardBtn) {
-        await discardBtn.click();
-        await this._sleep(500);
+    if (discard) {
+      let clicked = false;
+      try {
+        await discard.click({ timeout: 5000 });
+        clicked = true;
+      } catch {
+        // 被面板遮挡时用 DOM click 兜底（绕过 pointer-events / 稳定性检查）
+        const h = await discard.elementHandle().catch(() => null);
+        if (h) {
+          try {
+            await h.evaluate((el) => el.click());
+            clicked = true;
+          } catch { /* 继续尝试关闭按钮 */ }
+        }
       }
-    } else {
-      // 尝试 Escape 关闭
-      await this.page.keyboard.press('Escape');
+      if (clicked) {
+        await this._sleep(700);
+        await this._confirmDiscardDraft();
+        return;
+      }
+    }
+
+    // 兜底 1：关闭按钮（可能弹「保存草稿？」）
+    const closeBtn = await this._waitForAnyVisible([
+      'img[aria-label="Close"]', 'div[aria-label="Close"]',
+      'img[aria-label="关闭"]', 'div[aria-label="关闭"]',
+      'div[data-tooltip="Close"]', 'div[data-tooltip="关闭"]',
+      'img[alt="Close"]', 'img[alt="关闭"]',
+    ], 1500);
+    if (closeBtn) {
+      const clicked = await closeBtn.click({ timeout: 5000 }).then(() => true).catch(() => false);
+      if (clicked) {
+        await this._sleep(600);
+        await this._confirmDiscardDraft();
+        return;
+      }
+    }
+
+    // 兜底 2：Escape 的语义是「关闭并保存草稿」，所以按完必须立刻处理「保存草稿？」并丢弃。
+    await this.page.keyboard.press('Escape');
+    await this._sleep(600);
+    await this._confirmDiscardDraft();
+  }
+
+  async _confirmDiscardDraft() {
+    // 只点确认弹窗里的「丢弃」：不再全局匹配 Discard，避免误点工具栏或其他按钮。
+    const btn = await this._waitForAnyVisible([
+      'div[role="dialog"] div[role="button"]:has-text("Discard")',
+      'div[role="dialog"] button:has-text("Discard")',
+      'div[role="alertdialog"] div[role="button"]:has-text("Discard")',
+      'div[role="alertdialog"] button:has-text("Discard")',
+      'div[role="dialog"] div[role="button"]:has-text("舍弃")',
+      'div[role="dialog"] button:has-text("舍弃")',
+      'div[role="alertdialog"] div[role="button"]:has-text("舍弃")',
+      'div[role="alertdialog"] button:has-text("舍弃")',
+      'div[role="dialog"] div[role="button"]:has-text("放弃")',
+      'div[role="dialog"] button:has-text("放弃")',
+      'div[role="alertdialog"] div[role="button"]:has-text("放弃")',
+      'div[role="alertdialog"] button:has-text("放弃")',
+    ], 1200);
+    if (btn) {
+      await btn.click({ timeout: 4000 }).catch(() => {});
       await this._sleep(500);
     }
   }
@@ -1624,13 +1710,11 @@ async _scheduleSend() {
   // 于是又按一次 Enter —— 正是这次要避免的事。
   async _isComposeWindowOpen() {
     try {
-      return await this.page.evaluate(() => {
+      return await this.page.evaluate((selector) => {
         const subject = document.querySelector('input[name="subjectbox"]');
-        const body = document.querySelector(
-          'div[role="textbox"][aria-label*="Message Body"], div[role="textbox"][aria-label*="邮件正文"]'
-        );
+        const body = document.querySelector(selector);
         return !!(subject || body);
-      });
+      }, REPLY_BODY_SELECTOR);
     } catch (err) {
       // 页面正在跳转等情况下 evaluate 可能抛错 —— 保守地当作「还开着」，
       // 让上层走 Enter 兜底而不是误判成功。
@@ -2049,12 +2133,9 @@ async _handleConfirmationDialog() {
   // 纯读取，不改任何 DOM/焦点，避免干扰主流程。
   async _readReplyBoxState() {
     try {
-      return await this.page.evaluate(() => {
-        const body = Array.from(document.querySelectorAll(
-          'div[role="textbox"][aria-label*="Message Body"], ' +
-          'div[role="textbox"][contenteditable="true"], ' +
-          '.Am.Al.editable'
-        )).filter(el => el.offsetParent !== null)[0] || null;
+      return await this.page.evaluate((selector) => {
+        const body = Array.from(document.querySelectorAll(selector))
+          .filter(el => el.offsetParent !== null || el.getClientRects().length > 0)[0] || null;
 
         const hasBox = !!body;
         const bodyText = body ? (body.innerText || '').replace(/\s+/g, ' ').slice(0, 300) : '';
@@ -2074,7 +2155,7 @@ async _handleConfirmationDialog() {
           .join(', ');
 
         return { hasBox, bodyText, editable, focused, recipients };
-      });
+      }, REPLY_BODY_SELECTOR);
     } catch (e) {
       return { hasBox: false, bodyText: '', editable: false, focused: false, recipients: '' };
     }
@@ -2091,7 +2172,7 @@ async _handleConfirmationDialog() {
       const step2Count = await this.page.locator('div[role="dialog"][aria-label="Schedule send"]').filter({ visible: true }).count().catch(() => 0);
       const step3Date = await this.page.locator('input[aria-label="Date"]').filter({ visible: true }).count().catch(() => 0);
       const step3Time = await this.page.locator('input[aria-label="Time"]').filter({ visible: true }).count().catch(() => 0);
-      const replyCount = await this.page.locator('div[role="textbox"][aria-label*="Message Body"]').filter({ visible: true }).count().catch(() => 0);
+      const replyCount = await this.page.locator(REPLY_BODY_SELECTOR).filter({ visible: true }).count().catch(() => 0);
       const confirmCount = await this.page.locator('button[data-mdc-dialog-action="ok"]').filter({ visible: true }).count().catch(() => 0);
       // ★ inputValue() 会 auto-wait 元素出现（默认 30s）；step1/step2 时 Date/Time 输入框还不存在，
       //   会被拖满 30s 才 catch 到 —— 这正是「点 More send options / Schedule send 后卡 10s+」的真凶。
@@ -2169,7 +2250,8 @@ async _handleConfirmationDialog() {
         const step3DateVisible = Array.from(document.querySelectorAll('input[aria-label="Date"]')).some(vis);
         const step3TimeVisible = Array.from(document.querySelectorAll('input[aria-label="Time"]')).some(vis);
         const replyBoxVisible = Array.from(document.querySelectorAll(
-          'div[role="textbox"][aria-label*="Message Body"], div[role="textbox"][contenteditable="true"]'
+          'div[role="textbox"][aria-label*="Message Body"], div[role="textbox"][contenteditable="true"], ' +
+          'div[aria-label*="Message Body"][contenteditable="true"], div[contenteditable="true"]'
         )).some(vis);
 
         return { liveTexts, toasts, keywordNodes, step3DateVisible, step3TimeVisible, replyBoxVisible };
@@ -2196,7 +2278,7 @@ async _handleConfirmationDialog() {
     const state = await this._getSendState();
     const step3DateVisible = await this.page.locator('input[aria-label="Date"]').filter({ visible: true }).count().catch(() => 0);
     const step3TimeVisible = await this.page.locator('input[aria-label="Time"]').filter({ visible: true }).count().catch(() => 0);
-    const replyBoxVisible = await this.page.locator('div[role="textbox"][aria-label*="Message Body"]').filter({ visible: true }).count().catch(() => 0);
+    const replyBoxVisible = await this.page.locator(REPLY_BODY_SELECTOR).filter({ visible: true }).count().catch(() => 0);
     const panelClosed = step3DateVisible === 0 && step3TimeVisible === 0;
     const replyCollapsed = replyBoxVisible === 0;
     const noSending = !state.sending;
@@ -2429,10 +2511,6 @@ async _handleConfirmationDialog() {
 
   _log(message) {
     console.log(`[GmailAuto] ${message}`);
-  }
-
-  _emitProgress(current, total, channelId, email, status, message) {
-    this.emit('progress', { current, total, channelId, email, status, message });
   }
 }
 
