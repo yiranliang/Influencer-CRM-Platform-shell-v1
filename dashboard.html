@@ -2450,14 +2450,14 @@
         /* 11 列固定百分比宽度 */
         .pipeline-table th:nth-child(1), .pipeline-table td:nth-child(1) { width: 2.5%; min-width: 0; }
         .pipeline-table th:nth-child(2), .pipeline-table td:nth-child(2) { width: 7.5%; min-width: 0; }
-        .pipeline-table th:nth-child(3), .pipeline-table td:nth-child(3) { width: 9%; min-width: 0; }
+        .pipeline-table th:nth-child(3), .pipeline-table td:nth-child(3) { width: 10%; min-width: 0; }
         .pipeline-table th:nth-child(4), .pipeline-table td:nth-child(4) { width: 18%; min-width: 0; }
         .pipeline-table th:nth-child(5), .pipeline-table td:nth-child(5) { width: 7%; min-width: 0; }
         .pipeline-table th:nth-child(6), .pipeline-table td:nth-child(6) { width: 6%; min-width: 0; }
         .pipeline-table th:nth-child(7), .pipeline-table td:nth-child(7) { width: 5.5%; min-width: 0; }
         .pipeline-table th:nth-child(8), .pipeline-table td:nth-child(8) { width: 10%; min-width: 0; }
         .pipeline-table th:nth-child(9), .pipeline-table td:nth-child(9) { width: 8%; min-width: 0; }
-        .pipeline-table th:nth-child(10), .pipeline-table td:nth-child(10) { width: 18%; min-width: 0; padding-right: 6px; }
+        .pipeline-table th:nth-child(10), .pipeline-table td:nth-child(10) { width: 17%; min-width: 0; padding-right: 6px; }
         .pipeline-table th:nth-child(11), .pipeline-table td:nth-child(11) { width: 8.5%; min-width: 0; padding-right: 6px; }
         .pipeline-table th:last-child,
         .pipeline-table td:last-child { text-align: center; }
@@ -2772,6 +2772,37 @@
         }
         /* 上线状态 */
         .pipeline-online-cell { cursor: pointer; }
+        .pipeline-influencer-cell {
+            display: flex;
+            flex-direction: row;
+            align-items: center;
+            justify-content: center;
+            gap: 4px;
+            min-width: 0;
+            max-width: 100%;
+        }
+        .pipeline-influencer-cell .copy-cell {
+            display: block;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .pipeline-month-icon {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            flex: 0 0 auto;
+            width: 14px;
+            height: 14px;
+            color: var(--primary);
+            cursor: help;
+        }
+        .pipeline-month-icon svg {
+            display: block;
+            width: 14px;
+            height: 14px;
+        }
         .pipeline-online-cell:hover { background: var(--primary-soft); }
         .pipeline-online-badge {
             display: inline-flex;
@@ -2951,6 +2982,16 @@
             background: currentColor;
         }
         #influencerTableBody input:not([type="checkbox"]), #influencerTableBody select { font-size: 13px; padding: 4px 6px; font-family: inherit; line-height: 1.3; }
+        .outreach-inline-edit-cell { cursor: text; transition: background .15s ease; }
+        .outreach-inline-edit-cell:hover { background: var(--primary-soft); }
+        .outreach-inline-edit-input {
+            width: 100%;
+            box-sizing: border-box;
+            border: 1px solid var(--primary);
+            border-radius: 4px;
+            background: var(--bg-card);
+            color: var(--text-primary);
+        }
         /* Pipeline 表格 */
         .pipeline-table th, .pipeline-table td { padding: 8px 6px; font-size: 13px; }
         .pipeline-table td:nth-child(3),
@@ -3583,6 +3624,7 @@
                             <div class="add-influencer-menu">
                                 <div class="add-influencer-menu-item" onclick="clearSelectedInfluencers()">清除选中</div>
                                 <div class="add-influencer-menu-item" onclick="batchDelete()">删除选中</div>
+                                <div class="add-influencer-menu-item" onclick="batchModifyBrand()">批量修改品牌</div>
                                 <div class="add-influencer-menu-item batch-status-item">
                                     一键修改状态
                                     <div class="batch-status-menu">
@@ -4388,6 +4430,13 @@
     <div class="modal-content"><div class="modal-header"><h3>批量修改日期</h3><button onclick="closeModal('batchDateModal')">×</button></div>
     <div class="modal-body"><div class="form-group"><label>选择日期</label><input type="date" id="batchNewDate"></div></div>
     <div class="modal-footer"><button class="btn-secondary" onclick="closeModal('batchDateModal')">取消</button><button class="btn-primary" onclick="confirmBatchModifyDate()">确认修改</button></div></div>
+</div>
+
+<!-- 批量修改品牌弹窗 -->
+<div id="batchBrandModal" class="modal">
+    <div class="modal-content"><div class="modal-header"><h3>批量修改品牌</h3><button onclick="closeModal('batchBrandModal')">×</button></div>
+    <div class="modal-body"><div class="form-group"><label>选择品牌</label><select id="batchNewBrand"></select></div></div>
+    <div class="modal-footer"><button class="btn-secondary" onclick="closeModal('batchBrandModal')">取消</button><button class="btn-primary" onclick="confirmBatchModifyBrand()">确认修改</button></div></div>
 </div>
 
 <!-- 单条删除气泡确认：锚定在行内删除按钮旁 -->
@@ -5558,6 +5607,25 @@
         return html;
     }
 
+    // 编辑/批量修改品牌专用：保留旧品牌（即使它已不在邮件模板配置中），并支持空值。
+    function renderBrandEditOptions(selectedBrand, allowEmpty) {
+        var brands = Object.keys(emailConfig || {});
+        var selected = selectedBrand == null ? '' : String(selectedBrand);
+        var hasSelected = selected && brands.indexOf(selected) !== -1;
+        var html = '';
+        if (allowEmpty) {
+            html += '<option value="">' + (selected ? '无品牌' : '请选择品牌') + '</option>';
+        }
+        if (selected && !hasSelected) {
+            html += '<option value="' + escHTML(selected).replace(/"/g, '&quot;') + '" selected>' + escHTML(selected) + '</option>';
+        }
+        brands.forEach(function(brand) {
+            var isSelected = (brand === selected) ? ' selected' : '';
+            html += '<option value="' + escHTML(brand).replace(/"/g, '&quot;') + '"' + isSelected + '>' + escHTML(brand) + '</option>';
+        });
+        return html;
+    }
+
     function sortInfluencersByDate() {
         allInfluencers.sort(function(a, b) {
             var timeA = new Date(a.date).getTime();
@@ -6259,7 +6327,7 @@
                     '<td><input type="text" id="edit_name_' + idx + '" value="' + escHTML(item.name || '') + '" style="width:100px;padding:4px;"></td>' +
                     '<td><input type="text" id="edit_firstName_' + idx + '" value="' + escHTML(item.firstName || '') + '" placeholder="名字" style="width:80px;padding:4px;"></td>' +
                     '<td><input type="text" id="edit_email_' + idx + '" value="' + escHTML(item.email) + '" style="width:150px;padding:4px;"></td>' +
-                    '<td><input type="text" id="edit_brand_' + idx + '" value="' + escHTML(item.brand || '') + '" class="edit-mode-input" style="width:100px"></td>' +
+                    '<td><select id="edit_brand_' + idx + '" class="edit-mode-input" style="width:100px">' + renderBrandEditOptions(item.brand, true) + '</select></td>' +
                     '<td><input type="text" id="edit_channel_' + idx + '" value="' + escHTML(item.channel || '') + '" class="edit-mode-input" style="width:100px"></td>' +
                     '<td><select id="edit_status_' + idx + '" class="edit-mode-input">' + statusList.map(function(s) { return '<option value="' + s + '"' + (s === item.status ? ' selected' : '') + '>' + s + '</option>'; }).join('') + '</select></td>' +
                     '<td><input type="text" id="edit_note_' + idx + '" value="' + escHTML(item.note || '') + '" class="edit-mode-input" style="width:120px"></td>' +
@@ -6271,12 +6339,12 @@
                     '<td style="text-align:center;">' + rowNumber + '</td>' +
                     '<td>' + escHTML(item.date || '-') + '</td>' +
                     '<td><span class="copy-cell">' + escHTML(item.name || '-') + '</span></td>' +
-                    '<td>' + escHTML(item.firstName || '-') + '</td>' +
+                    '<td class="outreach-inline-edit-cell" onclick="startInlineEdit(\'' + item.id + '\', \'firstName\', this)" title="点击编辑名字">' + escHTML(item.firstName || '-') + '</td>' +
                     '<td><span class="copy-cell">' + escHTML(item.email) + '</span></td>' +
                     '<td>' + escHTML(item.brand || '-') + '</td>' +
                     '<td>' + escHTML(item.channel || '-') + '</td>' +
                     '<td><span class="status-badge status-' + item.status + '" onclick="showStatusMenu(event, \'' + escHTML(item.email) + '\', \'' + item.status + '\')" style="cursor:pointer;">' + (statusDisplayMap[item.status] || item.status) + '</span></td>' +
-                    '<td>' + escHTML(item.note || '-') + '</td>' +
+                    '<td class="outreach-inline-edit-cell" onclick="startInlineEdit(\'' + item.id + '\', \'note\', this)" title="点击编辑备注">' + escHTML(item.note || '-') + '</td>' +
                     '<td><div class="action-buttons">' +
                     '<button class="action-icon-btn edit-icon-btn" onclick="startEdit(\'' + item.id + '\')" title="编辑"><svg class="action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"></path></svg></button>' +
                     '<button class="action-icon-btn favorite-btn' + (item.favorited ? ' favorited' : '') + '" onclick="toggleInfluencerFavorite(\'' + item.id + '\')" title="' + (item.favorited ? '取消收藏' : '收藏') + '"><svg class="action-icon favorite-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg></button>' +
@@ -6293,6 +6361,52 @@
 
     function startEdit(id) { editingRowId = id; renderTable(); }
     function cancelEdit() { editingRowId = null; renderTable(); }
+
+    // 点击「名字 / 备注」单元格直接行内编辑，Enter 或失焦保存，Esc 取消。
+    function startInlineEdit(id, field, cell) {
+        if (!cell || cell.querySelector('input')) return;
+        var item = allInfluencers.find(function(i) { return i.id === id; });
+        if (!item) return;
+        var oldValue = field === 'firstName' ? (item.firstName || '') : (item.note || '');
+        var input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'outreach-inline-edit-input';
+        input.value = oldValue;
+        input.placeholder = field === 'firstName' ? '输入名字' : '输入备注';
+        input.setAttribute('aria-label', field === 'firstName' ? '编辑名字' : '编辑备注');
+        cell.innerHTML = '';
+        cell.appendChild(input);
+        input.focus();
+        input.select();
+
+        var finished = false;
+        function finish(save) {
+            if (finished) return;
+            finished = true;
+            if (save) {
+                var value = input.value;
+                if (field === 'firstName') value = value.trim();
+                if (value !== oldValue) {
+                    item[field] = value;
+                    saveInfluencers(false);
+                    showToast(field === 'firstName' ? '名字已更新' : '备注已更新', 'success');
+                    return;
+                }
+            }
+            renderTable();
+        }
+        input.addEventListener('keydown', function(e) {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                input.blur();
+            } else if (e.key === 'Escape') {
+                e.preventDefault();
+                finished = true;
+                renderTable();
+            }
+        });
+        input.addEventListener('blur', function() { finish(true); });
+    }
 
     function saveRow(id, idx) {
         var item = allInfluencers.find(function(i) { return i.id === id; });
@@ -7145,6 +7259,37 @@
     }
 
     function batchModifyStatus() { if (selectedInfluencerIds.size === 0) { alert('请至少选择一个红人'); return; } document.getElementById('batchStatusModal').style.display = 'flex'; }
+    function batchModifyBrand() {
+        if (selectedInfluencerIds.size === 0) { alert('请至少选择一个红人'); return; }
+        if (Object.keys(emailConfig || {}).length === 0) {
+            showToast('请先在邮件模板设置中添加品牌', 'error');
+            return;
+        }
+        var sel = document.getElementById('batchNewBrand');
+        if (sel) {
+            sel.innerHTML = renderBrandEditOptions('', true);
+            sel.value = '';
+        }
+        document.getElementById('batchBrandModal').style.display = 'flex';
+    }
+    function confirmBatchModifyBrand() {
+        var brand = document.getElementById('batchNewBrand')?.value || '';
+        if (!brand) {
+            showToast('请选择品牌', 'error');
+            return;
+        }
+        var count = 0;
+        allInfluencers.forEach(function(item) {
+            if (selectedInfluencerIds.has(item.id)) {
+                item.brand = brand;
+                syncBrandToPipeline(item.email, brand);
+                count++;
+            }
+        });
+        saveInfluencers(false);
+        closeModal('batchBrandModal');
+        showToast('已修改 ' + count + ' 个红人的品牌为 ' + brand, 'success');
+    }
     function confirmBatchModifyStatus() {
         var newStatus = document.getElementById('batchNewStatus').value;
         allInfluencers = allInfluencers.map(function(item) { if (selectedInfluencerIds.has(item.id)) { item.status = newStatus; if (newStatus === 'order-pending') syncToPipeline(item); } return item; });
@@ -8197,7 +8342,53 @@
             escHTML(mmdd) + ' ' + label + '</span>';
     }
 
+    var pipelineCurrentMonthKey = formatDate(new Date()).slice(0, 7);
+    var pipelineCurrentMonthEmails = {};
+    var pipelineCurrentMonthNames = {};
+
+    function buildPipelineCurrentMonthIndex() {
+        pipelineCurrentMonthKey = formatDate(new Date()).slice(0, 7);
+        pipelineCurrentMonthEmails = {};
+        pipelineCurrentMonthNames = {};
+        var month = pipelineCurrentMonthKey;
+        (pipelineData || []).forEach(function(rec) {
+            if (!rec || rec.archived === true) return;
+            if (String(rec.sampleDate || '').replace(/-/g, '/').slice(0, 7) !== month) return;
+            if ((Number(rec.sampleQty) || 0) <= 0) return;
+            var email = String(rec.email || '').trim().toLowerCase();
+            var name = String(rec.name || '').trim().toLowerCase();
+            if (email) pipelineCurrentMonthEmails[email] = true;
+            if (name) pipelineCurrentMonthNames[name] = true;
+        });
+    }
+
+    function pipelineHasCurrentMonthSample(item) {
+        if (!item) return false;
+        if (String(item.sampleDate || '').replace(/-/g, '/').slice(0, 7) === pipelineCurrentMonthKey) return false;
+        var email = String(item.email || '').trim().toLowerCase();
+        if (email) return !!pipelineCurrentMonthEmails[email];
+        var name = String(item.name || '').trim().toLowerCase();
+        return !!(name && pipelineCurrentMonthNames[name]);
+    }
+
+    function renderPipelineInfluencerCell(item) {
+        var label = item.name || item.email || '';
+        var nameCell = '<span class="copy-cell" title="' + escHTML(label) + '">' + escHTML(label) + '</span>';
+        if (pipelineHasCurrentMonthSample(item)) {
+            var tip = pipelineCurrentMonthKey + ' 也有寄样记录，可跳过重复查看';
+            nameCell += '<span class="pipeline-month-icon" title="' + escHTML(tip) +
+                '" role="img" aria-label="' + escHTML(tip) + '">' +
+                '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+                '<rect x="3" y="5" width="18" height="16" rx="3"></rect>' +
+                '<path d="M16 3v4M8 3v4M3 11h18"></path>' +
+                '<path d="M9 15l2 2 4-4"></path>' +
+                '</svg></span>';
+        }
+        return '<div class="pipeline-influencer-cell">' + nameCell + '</div>';
+    }
+
     function renderPipelineTable() {
+        buildPipelineCurrentMonthIndex();
         var start = (pipelineCurrentPage - 1) * pipelinePageSize;
         var pageData = pipelineFiltered.slice(start, start + pipelinePageSize);
         var tbody = document.getElementById('pipelineTableBody');
@@ -8214,7 +8405,7 @@
                     html += '<tr>' +
                         '<td><input type="checkbox" class="pipeline-row-checkbox" data-id="' + escHTML(item.id || '') + '" data-email="' + escHTML(item.email) + '"></td>' +
                         '<td><span style="color:var(--text-muted);">自动（今天）</span></td>' +
-                        '<td><span class="copy-cell">' + escHTML(item.name || item.email) + '</span></td>' +
+                        '<td>' + renderPipelineInfluencerCell(item) + '</td>' +
                         '<td><span class="copy-cell">' + escHTML(item.email) + '</span></td>' +
                         '<td>' + escHTML(item.brand || '-') + '</td>' +
                         '<td>' + escHTML(item.channel || '-') + '</td>' +
@@ -8232,7 +8423,7 @@
                     html += '<tr>' +
                         '<td><input type="checkbox" class="pipeline-row-checkbox" data-id="' + escHTML(item.id || '') + '" data-email="' + escHTML(item.email) + '"></td>' +
                         '<td><input type="date" id="pipe_edit_date_' + idx + '" value="' + (item.sampleDate ? item.sampleDate.replace(/\//g, '-') : '') + '"></td>' +
-                        '<td><span class="copy-cell">' + escHTML(item.name || item.email) + '</span></td>' +
+                        '<td>' + renderPipelineInfluencerCell(item) + '</td>' +
                         '<td><span class="copy-cell">' + escHTML(item.email) + '</span></td>' +
                         '<td><input type="text" id="pipe_edit_brand_' + idx + '" value="' + escHTML(item.brand || '') + '"></td>' +
                         '<td><input type="text" id="pipe_edit_channel_' + idx + '" value="' + escHTML(item.channel || '') + '"></td>' +
@@ -8257,7 +8448,7 @@
                 html += '<tr' + rowClass + '>' +
                     '<td><input type="checkbox" class="pipeline-row-checkbox" data-id="' + escHTML(item.id || '') + '" data-email="' + escHTML(item.email) + '"></td>' +
                     '<td>' + (item.sampleDate || '-') + '</td>' +
-                    '<td><span class="copy-cell">' + escHTML(item.name || item.email) + '</span></td>' +
+                    '<td>' + renderPipelineInfluencerCell(item) + '</td>' +
                     '<td><span class="copy-cell">' + escHTML(item.email) + '</span></td>' +
                     '<td>' + escHTML(item.brand || '-') + '</td>' +
                     '<td>' + escHTML(item.channel || '-') + '</td>' +
